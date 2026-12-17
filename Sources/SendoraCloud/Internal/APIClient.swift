@@ -42,17 +42,25 @@ final class APIClient: NSObject, URLSessionDelegate {
 
     /// `transport` is a test seam; `nil` builds the production `URLSession`
     /// (ephemeral, 10 s request / 15 s resource timeouts, pinning delegate).
-    init(baseUrl: String, apiKey: String, pinnedSPKIHashes: [String] = [], transport: SendoraHTTPTransport? = nil) {
+    ///
+    /// `deviceProofs` (ADR-039, 5.11.0): when given, every request goes through `DeviceBoundTransport`, which attaches
+    /// device-key proofs to the sign-in and refresh-token routes. `nil` = no proofs, sessions are never bound.
+    init(
+        baseUrl: String, apiKey: String, pinnedSPKIHashes: [String] = [], transport: SendoraHTTPTransport? = nil,
+        deviceProofs: DeviceProofs? = nil
+    ) {
         self.baseUrl = baseUrl.hasSuffix("/") ? String(baseUrl.dropLast()) : baseUrl
         self.apiKey = apiKey
         self.pinnedSPKIHashes = Set(pinnedSPKIHashes)
         super.init()
+        let base: SendoraHTTPTransport
         if let transport = transport {
-            self.transport = transport
+            base = transport
         } else {
             let config = Self.makeSessionConfiguration()
-            self.transport = URLSessionTransport(session: URLSession(configuration: config, delegate: self, delegateQueue: nil))
+            base = URLSessionTransport(session: URLSession(configuration: config, delegate: self, delegateQueue: nil))
         }
+        self.transport = deviceProofs.map { DeviceBoundTransport(inner: base, proofs: $0) } ?? base
     }
 
     /// (s58.415, G3) The API ORIGIN this client talks to: scheme + host[:port], lower-case — what a stored session /

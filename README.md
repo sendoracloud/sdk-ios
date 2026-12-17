@@ -17,7 +17,7 @@ Choose **Up to Next Major Version**, with the current release as the minimum.
 Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/sendoracloud/sdk-ios", from: "5.10.0"),
+.package(url: "https://github.com/sendoracloud/sdk-ios", from: "5.11.0"),
 ```
 
 ### Upgrading from 4.x
@@ -337,6 +337,23 @@ matching key. A fresh mint under the wrong key rejects `PROJECT_MISMATCH` and re
 
 Passkeys via `SendoraCloud.passkeys?` (iOS 16+ via ASAuthorization).
 OIDC SSO via `SendoraCloud.sso?.signInWithOidc(returnTo:from:completion:)` (ASWebAuthenticationSession).
+
+### Device-bound sessions (5.11.0)
+
+When an **account** signs in, the SDK creates a P-256 key in the Secure Enclave and proves it to the server (RFC 9449
+DPoP). The server binds the session to that key, and every token refresh then carries a fresh proof.
+
+- A copied refresh token is refused on any other device, and the refusal does not sign the real device out.
+- A refresh the device repeats on a bad network is accepted — it is provably the same device.
+- The key never leaves the device. On a new phone, or after a restore from a backup, the account signs in again once:
+  the listener gets `signedOut(.sessionExpired)` and `lastSignedOutEndReason()` is `.revoked`.
+- Guests are not bound. A sign-in never fails because of the key store: without a key the session is simply unbound.
+
+It is on by default and needs no code. To turn it off:
+
+```swift
+let cfg = SendoraCloudConfig(apiKey: key, deviceBoundSessions: false)
+```
 
 ## Support (5.5.0)
 

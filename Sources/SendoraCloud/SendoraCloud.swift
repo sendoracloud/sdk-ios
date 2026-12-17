@@ -144,7 +144,8 @@ public final class SendoraCloud {
             // `true`), so `autoTrackEngagement: false` was silently ignored.
             autoTrackEngagement: cfg.autoTrackEngagement,
             expectedProjectId: cfg.expectedProjectId,
-            autoRestoreHeldGuest: cfg.autoRestoreHeldGuest
+            autoRestoreHeldGuest: cfg.autoRestoreHeldGuest,
+            deviceBoundSessions: cfg.deviceBoundSessions
         )
 
         do {
@@ -185,7 +186,10 @@ public final class SendoraCloud {
             let client = APIClient(
                 baseUrl: finalConfig.apiBaseUrl,
                 apiKey: finalConfig.apiKey,
-                pinnedSPKIHashes: finalConfig.pinnedSPKIHashes
+                pinnedSPKIHashes: finalConfig.pinnedSPKIHashes,
+                // ADR-039: account sessions are bound to a Secure Enclave key (see `DeviceProofs`).
+                deviceProofs: finalConfig.deviceBoundSessions
+                    ? DeviceProofs(storage: store, keys: SystemDeviceKeyProvider()) : nil
             )
             self.apiClient = client
 

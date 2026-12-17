@@ -335,6 +335,19 @@ final class SendoraStorage {
     static let linkRevokeTokensMax = 200
     static let linkRevokeTokenMaxLength = 200
 
+    /// ADR-039 (5.11.0) — the device keys bound sessions are proven with, and the server's proof nonce
+    /// (`DeviceProofs`). ONE Keychain item.
+    /// ⚠ NOT in `travellingAuthKeys`, and that is the point: it stays `…ThisDeviceOnly`. A session's tokens travel in
+    /// a backup; the key that proves the session is this device's must not. (A Secure Enclave key could not be used
+    /// elsewhere anyway — its stored form is the enclave's own wrapped handle.)
+    static let deviceBindingKey = "sendora_auth_pop"
+
+    func readDeviceBinding() -> SendoraSecureRead { secure.read(SendoraStorage.deviceBindingKey) }
+
+    /// Confirmed (Keychain status). `false` = the previous record is still what is stored.
+    @discardableResult
+    func writeDeviceBinding(_ value: String) -> Bool { secure.write(SendoraStorage.deviceBindingKey, value) }
+
     /// (s58.415, D2) The Keychain keys written `kSecAttrAccessibleAfterFirstUnlock` (they travel in an encrypted
     /// backup / Quick Start): every key that is, or holds, a session credential. See `KeychainSecureStore.accessibility`.
     static let travellingAuthKeys: Set<String> =
@@ -345,6 +358,7 @@ final class SendoraStorage {
     static let secureKeys: [String] =
         ["sendora_user_id", "sendora_device_id"] + frozenAuthKeys + [authSessionKey] + heldSlotKeys
         + [knownDevicesKey, linkRevokeTokensKey] + quarantineSlotKeys + [refreshInflightKey, mintKeyKey]
+        + [deviceBindingKey]
 
     /// (step-2 review T2) Session keys whose read kept failing for the whole INV-17 window while the device was
     /// known to be unlocked: a PERMANENT failure (−34018 with no keychain entitlement, `errSecDecode` bytes). They

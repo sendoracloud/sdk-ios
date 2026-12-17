@@ -83,7 +83,10 @@ final class LiveStagingTests: XCTestCase {
         apiKey = cfg.apiKey
         base = cfg.base
         transport = LiveTransport()
-        client = APIClient(baseUrl: cfg.base, apiKey: apiKey, transport: transport)
+        // ADR-039 (5.11.0): device proofs ON, as in the shipped SDK (software keys on a Mac CLI).
+        client = APIClient(baseUrl: cfg.base, apiKey: apiKey, transport: transport,
+                           deviceProofs: DeviceProofs(storage: SendoraStorage(secure: RecordingSecureStore(), plain: RecordingPlainStore()),
+                                                      keys: SoftwareDeviceKeyProvider()))
     }
 
     /// Scenario `"<n><sub> …"` reports contract step `T<n>` (a sub-case that fails fails the step).

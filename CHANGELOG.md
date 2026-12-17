@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.11.0 — 2026-12-17 — tokens refresh while the app is active, and earlier (s58.421)
+
+- **An account's session is bound to this device (ADR-039).** When an account signs in, the SDK makes a key in the
+  Secure Enclave and proves it to the server; from then on every token refresh carries a fresh proof from that key.
+  - A copy of the session's tokens is useless on any other device — the server refuses it and does not sign you out.
+  - A refresh repeated on a bad network is provably this device, so it is accepted instead of ending the session.
+  - **What changes for a player:** on a NEW phone, or after a restore from a backup, an account signs in again once —
+    the key does not travel. It appears as `signedOut(.sessionExpired)`, `lastSignedOutEndReason() == .revoked`.
+  - Guests are not bound and behave as before. Sessions created by an earlier SDK version stay unbound until the next
+    sign-in. If the Secure Enclave cannot make a key, the sign-in still succeeds, unbound.
+  - On by default; `SendoraCloudConfig(deviceBoundSessions: false)` turns it off. Inert until the server enforces it.
+  - One new Keychain item, `sendora_auth_pop` (`ThisDeviceOnly`). No change to any existing key, method or event.
+- **The SDK no longer starts a refresh on its own while the app is not active.** The 60-second timer does nothing unless
+  the app is active (`inactive` — the app switcher, a system sheet — does not count, and an app extension never is). A
+  refresh that began as the app was being suspended could rotate the token on the server and lose the answer, which
+  signed an account out at the next launch. `getAccessToken` in the background still refreshes an expired token.
+- **Refresh happens earlier — and actually happens.** A scheduled refresh is due once a fifth of the access token's
+  lifetime is left (12 minutes of a 60-minute token; never later than 2 minutes before expiry), checked every minute
+  while active and each time the app becomes active. Before, the timer's early-refresh branch handed back the cached
+  token without refreshing, so a refresh only ever ran in the token's last 30 seconds.
+- **An unanswered refresh is sent again, with the same token, when the app next becomes active.**
+- **Background time is requested per attempt.** The expiring activity now covers one refresh attempt (marker → request →
+  confirmed Keychain write) instead of the whole 35-second retry schedule, which could outlast what iOS grants.
+- No API change, no new event, no Keychain key.
+
 ## 5.10.0 — guest accounts survive storage and network failures (s58.415)
 
 - **A guest account is never lost to a storage or network failure (s58.415, ADR-033 rev 3 §3.8 + ADR-036).** A guest's

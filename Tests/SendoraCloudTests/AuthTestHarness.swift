@@ -215,8 +215,14 @@ enum TestJWT {
                      sid: String = "sid-1",
                      isAnonymous: Bool = true,
                      project: String?? = .some(projectA),
-                     exp: Int = 4_000_000_000) -> String {
-        var claims: [String: Any] = ["sub": sub, "sid": sid, "is_anonymous": isAnonymous, "iat": 1_760_000_000, "exp": exp]
+                     exp: Int = 4_000_000_000,
+                     iat: Int? = 1_760_000_000,
+                     jkt: String? = nil) -> String {
+        var claims: [String: Any] = ["sub": sub, "sid": sid, "is_anonymous": isAnonymous, "exp": exp]
+        // ADR-039: `cnf.jkt` = the device key the server bound this session to (absent = not bound).
+        if let jkt = jkt { claims["cnf"] = ["jkt": jkt] }
+        // `iat: nil` omits the claim (INV-18 reads the lifetime from `exp − iat`; without it the 2-minute floor applies).
+        if let iat = iat { claims["iat"] = iat }
         if let p = project { claims["project"] = p.map { $0 as Any } ?? NSNull() }
         // `.sortedKeys`: the same claims must make the same bytes. Unsorted, the header came out as
         // {"typ","alg"} on some iOS-Simulator runs and a test comparing two minted tokens flaked (5.7.0).
@@ -303,6 +309,15 @@ final class AuthHarness {
     /// (T2) "Is the device unlocked?" as the machine samples it. `false` by default: this harness's read errors are
     /// −25308 (`errSecInteractionNotAllowed`) — the phone has not been unlocked since boot.
     var deviceUnlocked: Bool? = false
+    /// (5.11.0, INV-18) "Is the app active?" as the machine samples it — `false` models a backgrounded / inactive app.
+    var foreground = true
+    /// ADR-039 (5.11.0): `nil` (the default) = no device proofs, exactly the pre-5.11.0 client. Set BEFORE `boot()`.
+    var deviceKeys: SendoraDeviceKeyProvider?
+    private(set) var proofs: DeviceProofs?
+    /// Let everything already queued on the machine's ops queue (and a request it issued) run: for "nothing was sent".
+    func drain() {
+        for _ in 0..<3 { auth.opsQueue.sync {}; usleep(15_000) }
+    }
 
     static let frozenAuthKeys = ["sendora_auth_access_token", "sendora_auth_access_expires", "sendora_auth_refresh_token", "sendora_auth_user"]
 
@@ -379,7 +394,9 @@ final class AuthHarness {
         recordedEvents.removeAll(); identityChanges.removeAll(); clearEffects.removeAll(); withheldHookCalls = 0
         eventLock.unlock()
         storage = SendoraStorage(secure: secure, plain: plain)
-        client = APIClient(baseUrl: "https://stub.sendora.test", apiKey: "pk_test_000000000000000000", transport: transport)
+        proofs = deviceKeys.map { DeviceProofs(storage: storage, keys: $0) }
+        client = APIClient(baseUrl: "https://stub.sendora.test", apiKey: "pk_test_000000000000000000", transport: transport,
+                           deviceProofs: proofs)
         let config = SendoraCloudAuth.MachineConfig(expectedProjectId: expectedProjectId, configProjectId: configProjectId,
                                                     autoRestoreHeldGuest: autoRestoreHeldGuest, schedulesTimers: false,
                                                     clock: clock, graceRetryScale: graceRetryScale,
@@ -388,7 +405,8 @@ final class AuthHarness {
                                                     backgroundActivity: { [weak self] _ in
                                                         self?.noteActivity("begin")
                                                         return { [weak self] in self?.noteActivity("end") }
-                                                    })
+                                                    },
+                                                    isForeground: { [weak self] in self?.foreground ?? true })
         auth = SendoraCloudAuth(
             client: client,
             storage: storage,

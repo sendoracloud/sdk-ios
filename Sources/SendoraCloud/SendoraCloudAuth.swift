@@ -519,6 +519,10 @@ public final class SendoraCloudAuth {
         /// (s58.415, iOS #4) Test seam: begin a background activity, return its END. `nil` = the platform: on UIKit
         /// `ProcessInfo.performExpiringActivity` (extension-safe — no `UIApplication.shared`); elsewhere a no-op.
         var backgroundActivity: ((String) -> () -> Void)? = nil
+        /// (5.11.0, INV-18) Test seam: "is the app in the foreground (active) right now?". `nil` = the platform: on
+        /// UIKit `AppActiveMonitor` (`didBecomeActive` / `willResignActive`; an app extension is never active); off
+        /// UIKit there is no app lifecycle, so always `true`.
+        var isForeground: (() -> Bool)? = nil
     }
 
     /// What the parent SDK does when the current identity is cleared (the
@@ -1233,14 +1237,18 @@ public final class SendoraCloudAuth {
     /// `force` skips the stashed-token short-circuit (a caller with out-of-band
     /// evidence the tracked deadline is wrong); the cron and the sibling-join
     /// path leave it off.
-    internal func refreshAccessToken(force: Bool, graceRetry: Bool = false, completion: @escaping (String?) -> Void) {
-        opsQueue.async { self.performRefresh(force: force, graceRetry: graceRetry, completion) }
+    ///
+    /// `staleToken` (5.11.0): with `force`, refresh only while the stashed access token is still THIS one — the
+    /// proactive tick decided on a snapshot, and if another refresh landed before this one runs the fresh token is
+    /// served instead of being rotated again.
+    internal func refreshAccessToken(force: Bool, graceRetry: Bool = false, staleToken: String? = nil, completion: @escaping (String?) -> Void) {
+        opsQueue.async { self.performRefresh(force: force, graceRetry: graceRetry, staleToken: staleToken, completion) }
     }
 
     /// The refresh body. Runs ON `opsQueue` (an identity attempt calls it
     /// directly while it holds the queue). Single-flight: a second caller joins
     /// the in-flight request. Re-reads the stored refresh token at firing time.
-    internal func performRefresh(force: Bool = false, graceRetry isGraceRetry: Bool = false, _ completion: @escaping (String?) -> Void) {
+    internal func performRefresh(force: Bool = false, graceRetry isGraceRetry: Bool = false, staleToken: String? = nil, _ completion: @escaping (String?) -> Void) {
         // rev 3: an unreadable store is re-read first (INV-17), and an unconfirmed rotation write is retried
         // BEFORE anything is sent (INV-16 — the write is repaired, never the rotation).
         recoverStorageIfNeeded()
@@ -1279,7 +1287,10 @@ public final class SendoraCloudAuth {
         // acquired `isRefreshing`. Same guard as the fast path — no clock-skew
         // learning here, nothing proves this token just arrived from the server.
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if !force, let stashedAccess = stashedAccess, !stashedAccess.isEmpty,
+        // (5.11.0) A forced refresh that names the token it distrusts refreshes only while that token is still the
+        // stashed one.
+        let distrustsStashed = force && (staleToken == nil || stashedAccess == staleToken)
+        if !distrustsStashed, let stashedAccess = stashedAccess, !stashedAccess.isEmpty,
            canServeToken(stashedAccess, expiresAt: stashedExp, nowMs: nowMs) {
             completeRefresh(token: stashedAccess)
             return
@@ -1289,8 +1300,9 @@ public final class SendoraCloudAuth {
         // never reaches disk, the next launch knows a rotation was in flight and refreshes at once (inside the
         // grace). A marker we cannot write ABORTS the refresh: the token on disk is still good; never send without it.
         // (T2) A memory-only session (its refresh key given up as permanently unreadable) has no disk copy to protect.
-        // (s58.415, iOS #4) A background activity covers the marker write → request → confirmed commit (and the
-        // grace schedule): a suspension mid-request used to tear the socket down after the server rotated.
+        // (s58.415, iOS #4) A background activity covers the marker write → request → confirmed commit: a suspension
+        // mid-request used to tear the socket down after the server rotated. (5.11.0: no longer held across the grace
+        // schedule — each retry that fires takes its own.)
         beginRefreshActivity()
         guard commitRefreshMarker(sid: sentSid, set: true) || storage.sessionIsMemoryOnly else {
             completeRefresh(token: nil)
@@ -1447,42 +1459,90 @@ public final class SendoraCloudAuth {
         return performRefreshSync()
     }
 
-    // MARK: - Proactive refresh (s58.73)
+    // MARK: - Proactive refresh (s58.73; INV-18 since 5.11.0)
 
-    /// Background timer + UIApplication.didBecomeActive observer that
-    /// triggers a refresh when the access token enters the last 20%
-    /// of its TTL ± 30s jitter. Armed ONLY by an install commit; stopped by a
-    /// clear / withhold commit (ADR-033 INV-1). Never refreshes a held guest.
+    /// INV-18: is the app in the foreground? iOS = ACTIVE (`inactive` — the app switcher, a system sheet, the moment
+    /// before `background` — is not: a swipe-kill from the switcher is exactly where a rotation's answer is lost).
+    /// An app extension is never active. Off UIKit there is no app lifecycle → `true`.
+    internal func isForeground() -> Bool {
+        if let seam = machineConfig.isForeground { return seam() }
+        #if canImport(UIKit) && !os(watchOS)
+        return AppActiveMonitor.shared.isActive
+        #else
+        return true
+        #endif
+    }
+
+    /// (5.11.0) The last attempt for the CURRENT token ended without an answer (transient / outcome unknown) and no
+    /// grace retry is scheduled — the schedule ran out, or the app was suspended through it. Keyed on the ATTEMPT,
+    /// never on the INV-16 marker alone: a pending commit keeps the marker too, and presenting the token then would
+    /// rotate the pair that was just installed.
+    internal func refreshUnresolved() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let g = graceRetry, !g.scheduled, !isRefreshing, !pendingCommit, pendingRotation == nil,
+              withheldState == nil else { return false }
+        return (current?.refreshToken ?? limbo?.refreshToken) == g.sent
+    }
+
+    /// One pass of the proactive cron: every 60 s while armed, and each time the app becomes active.
+    ///
+    /// INV-18 — everything below the gate is a refresh the SDK starts on its OWN (nobody asked for a token), so it
+    /// starts only while the app is active: a timer that fired as the app was being suspended used to rotate the token
+    /// and lose the answer. In the background `getAccessToken` still refreshes on demand, and the grace retries of an
+    /// attempt already made still run (the SAME token, inside the server's replay window).
+    ///
+    /// Order: (1) an attempt that ended without an answer is presented again with the same token; (2) a cached token
+    /// the combined guard refuses is repaired; (3) the threshold — a fifth of the token's lifetime left
+    /// (`RefreshSchedule`; it was the last 30–90 s, and with `force: false` the old branch did not refresh at all while
+    /// the token was still servable). Never refreshes a held guest.
+    internal func proactiveTick(knownForeground: Bool = false) {
+        retryPendingCommitIfNeeded() // rev 3 INV-16: the next tick repairs an unconfirmed write
+        guard knownForeground || isForeground() else { return }
+        if refreshUnresolved() {
+            refreshAccessToken(force: true, graceRetry: true) { _ in }
+            return
+        }
+        let snapshot = currentTokenSnapshot()
+        guard let token = snapshot.token else { return }
+        let now = nowMs()
+        let expMs = snapshot.expiresAt
+        // Repair, not just anticipate: the combined guard is the only thing
+        // here that can see a deadline left stale by a backwards clock step.
+        if !canServeToken(token, expiresAt: expMs, nowMs: now) {
+            refreshAndReconcile(nowMs: now) { _ in }
+            return
+        }
+        let due = RefreshSchedule.scheduledRefreshDue(
+            ttlMs: RefreshSchedule.accessTokenTtlMs(decodeJwtPayload(token)),
+            remainingMs: expMs - now,
+            foreground: true
+        )
+        if due { refreshAccessToken(force: true, staleToken: token) { _ in } }
+    }
+
+    /// (5.11.0, INV-18) The app became active: one pass at once. The notification itself is the proof — the pass does
+    /// not wait for `AppActiveMonitor` to have observed the same notification.
+    internal func handleAppDidBecomeActive() {
+        lock.lock()
+        let armed = cronArmed
+        lock.unlock()
+        guard armed else { return }
+        proactiveTick(knownForeground: true)
+    }
+
+    /// Timer + `didBecomeActive` observer driving `proactiveTick`. Armed ONLY by an install commit; stopped by a
+    /// clear / withhold commit (ADR-033 INV-1).
     internal func startProactiveRefreshCron() {
         lock.lock()
         let alreadyArmed = cronArmed
         cronArmed = true
         lock.unlock()
         guard !alreadyArmed, machineConfig.schedulesTimers else { return }
-        let tick: () -> Void = { [weak self] in
-            guard let self = self else { return }
-            self.retryPendingCommitIfNeeded() // rev 3 INV-16: the next tick repairs an unconfirmed write
-            let snapshot = self.currentTokenSnapshot()
-            guard let token = snapshot.token else { return }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let expMs = snapshot.expiresAt
-            // Repair, not just anticipate: the combined guard is the only thing
-            // here that can see a deadline left stale by a backwards clock step.
-            if !self.canServeToken(token, expiresAt: expMs, nowMs: nowMs) {
-                self.refreshAndReconcile(nowMs: nowMs) { _ in }
-                return
-            }
-            let remainingMs = expMs - nowMs
-            if remainingMs <= 0 { return }
-            let guessOriginalMs: Int64 = max(remainingMs, 5 * 60 * 1000)
-            let jitter = Int64.random(in: -30_000...30_000)
-            let fireWhenRemainingMs = Int64(Double(guessOriginalMs) * 0.2) + jitter
-            if remainingMs <= fireWhenRemainingMs {
-                self.refreshAccessToken(force: false) { _ in }
-            }
-        }
-        tick()
-        let t = Timer(timeInterval: 60.0, repeats: true) { _ in tick() }
+        #if canImport(UIKit) && !os(watchOS)
+        _ = AppActiveMonitor.shared // start observing before the first tick asks
+        #endif
+        proactiveTick()
+        let t = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in self?.proactiveTick() }
         RunLoop.main.add(t, forMode: .common)
         self.proactiveTimer = t
         #if canImport(UIKit)
@@ -1490,7 +1550,7 @@ public final class SendoraCloudAuth {
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in tick() }
+        ) { [weak self] _ in self?.handleAppDidBecomeActive() }
         #endif
     }
 
@@ -1514,8 +1574,8 @@ public final class SendoraCloudAuth {
             isRefreshing = false
             return cs
         }()
-        // (iOS #4) The commit ran (or nothing was sent): release the background activity unless a grace retry of this
-        // outcome-unknown refresh is still scheduled.
+        // (iOS #4) The commit ran (or nothing was sent): release the background activity. (5.11.0) Also when a grace
+        // retry is scheduled — holding it across the 35 s schedule outlasted iOS's ~30 s budget; the retry takes its own.
         endRefreshActivityIfIdle()
         for cb in callbacks { cb(token) }
     }
@@ -1532,10 +1592,11 @@ public final class SendoraCloudAuth {
         if refreshActivityEnd == nil { refreshActivityEnd = end; lock.unlock() } else { lock.unlock(); end() }
     }
 
-    /// End the activity unless a refresh is running or a grace retry is still scheduled.
+    /// End the activity unless a refresh is running. (5.11.0: a scheduled grace retry no longer keeps it — the
+    /// activity covers one attempt, marker → confirmed commit; `performRefresh` begins a new one for each retry.)
     internal func endRefreshActivityIfIdle() {
         lock.lock()
-        let busy = isRefreshing || (graceRetry?.scheduled ?? false)
+        let busy = isRefreshing
         let end = busy ? nil : refreshActivityEnd
         if !busy { refreshActivityEnd = nil }
         lock.unlock()
@@ -2262,8 +2323,9 @@ internal func decodeJwtExp(_ token: String) -> Double? {
 /// SDK ends the activity — or the system says it is expiring (the block is then called again with `expired == true`,
 /// which releases the waiting one). The returned closure ends it; calling it twice is harmless.
 enum ExpiringActivity {
-    /// Never hold the process longer than this, whatever happens to the end call.
-    static let maxHoldSeconds: Double = 170
+    /// Never hold the process longer than this, whatever happens to the end call. One attempt = a 10 s request bound +
+    /// the Keychain writes; iOS grants roughly 30 s in all (5.11.0: was 170, sized for the whole grace schedule).
+    static let maxHoldSeconds: Double = 25
 
     static func begin(_ reason: String) -> () -> Void {
         let sem = DispatchSemaphore(value: 0)
@@ -2280,6 +2342,35 @@ enum ExpiringActivity {
             sem.signal()
         }
     }
+}
+
+/// (5.11.0, INV-18) "Is the app active?" without `UIApplication.shared` (unavailable in app extensions): kept current
+/// by `didBecomeActive` (→ true) / `willResignActive` (→ false); the initial value is `applicationState == .active`,
+/// sampled once on the MAIN thread through the `sharedApplication` selector. No `UIApplication` object (an app
+/// extension) → never active: a short-lived extension must not start a rotation on its own.
+final class AppActiveMonitor {
+    static let shared = AppActiveMonitor()
+    private let lock = NSLock()
+    private var active = false
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in self?.set(true) })
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in self?.set(false) })
+        let read: () -> Void = { [weak self] in
+            let selector = NSSelectorFromString("sharedApplication")
+            guard UIApplication.responds(to: selector),
+                  let app = UIApplication.perform(selector)?.takeUnretainedValue() as? UIApplication else { return }
+            // A notification that already arrived is newer than this sample only when it said "active".
+            if app.applicationState == .active { self?.set(true) }
+        }
+        if Thread.isMainThread { read() } else { DispatchQueue.main.async(execute: read) }
+    }
+
+    private func set(_ value: Bool) { lock.lock(); active = value; lock.unlock() }
+
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
 }
 
 /// (step-2 review T2) "Is the device known to be unlocked?" without `UIApplication.shared` (unavailable in app

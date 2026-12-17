@@ -371,7 +371,9 @@ final class GuestLossTests: XCTestCase {
         XCTAssertNotNil(markerAtRequest)
         XCTAssertEqual(h.activityEvents, ["begin", "end"], "ended once the rotated pair is committed")
         XCTAssertNil(h.refreshMarker)
-        // Outcome unknown: held across the grace schedule, released when it ends.
+        // Outcome unknown. (5.11.0 — pin CONVERTED: the activity used to be held across the whole grace schedule, which
+        // can outlast iOS's ~30 s budget.) It now covers ONE attempt: released when the attempt ends without an answer,
+        // and the grace retry that fires takes its own.
         let g = AuthHarness()
         g.graceRetryScale = 0.01
         g.seedSession(user: Self.guest, access: Self.guestToken(), refresh: "rt-anon")
@@ -382,9 +384,9 @@ final class GuestLossTests: XCTestCase {
             return calls == 1 ? .offline : self.refreshOk(Self.guest.id, refresh: "rt-anon-2")
         }
         XCTAssertNil(g.getAccessToken(forceRefresh: true))
-        XCTAssertEqual(g.activityEvents, ["begin"], "still held while the grace retry is scheduled")
+        XCTAssertEqual(Array(g.activityEvents.prefix(2)), ["begin", "end"], "released when the attempt ended, not held across the schedule")
         XCTAssertTrue(g.eventually { g.storedRefresh == "rt-anon-2" })
-        XCTAssertTrue(g.eventually { g.activityEvents == ["begin", "end"] }, "ended after the retry committed")
+        XCTAssertTrue(g.eventually { g.activityEvents == ["begin", "end", "begin", "end"] }, "the retry took its own activity and released it after its commit")
     }
 
     // MARK: - iOS #8 — a failed rotation-only write is retried and blocks the next rotation

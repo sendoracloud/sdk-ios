@@ -65,6 +65,13 @@ public struct SendoraCloudConfig {
     /// held and still restores at the cap. Default `true` (§8-Q1).
     public var autoRestoreHeldGuest: Bool
 
+    /// ADR-039 (5.11.0) — bind an ACCOUNT's session to a key in this device's Secure Enclave. The key signs a short
+    /// proof on every token refresh, so a copy of the session's tokens is useless on any other device, and a refresh
+    /// repeated on a bad network is provably this device (never a false sign-out). Guests are not bound.
+    /// Costs the player one thing: on a NEW phone (or after a restore from backup) an account signs in again — the
+    /// key does not travel. Default `true`. `false` sends no proofs; sessions behave as in 5.10.0.
+    public var deviceBoundSessions: Bool
+
     public init(
         apiKey: String,
         projectId: String? = nil,
@@ -80,7 +87,8 @@ public struct SendoraCloudConfig {
         autoTrackLifecycle: Bool = true,
         autoTrackEngagement: Bool = true,
         expectedProjectId: String? = nil,
-        autoRestoreHeldGuest: Bool = true
+        autoRestoreHeldGuest: Bool = true,
+        deviceBoundSessions: Bool = true
     ) {
         self.apiKey = apiKey
         self.projectId = projectId
@@ -97,6 +105,7 @@ public struct SendoraCloudConfig {
         self.autoTrackEngagement = autoTrackEngagement
         self.expectedProjectId = expectedProjectId
         self.autoRestoreHeldGuest = autoRestoreHeldGuest
+        self.deviceBoundSessions = deviceBoundSessions
     }
 }
 

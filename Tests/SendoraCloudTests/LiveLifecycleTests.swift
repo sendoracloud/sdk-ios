@@ -61,6 +61,7 @@ final class LiveLifecycleTests: XCTestCase {
     private var cfg: LiveEnv.Config!
     private var wire: JarTransport!
     private var client: APIClient!
+    private var proofs: DeviceProofs!
     private var failures: [String] = []
     private var evidence: [String] = []
     private var stopped = false
@@ -69,7 +70,11 @@ final class LiveLifecycleTests: XCTestCase {
     override func setUpWithError() throws {
         cfg = try LiveEnv.require()
         wire = JarTransport()
-        client = APIClient(baseUrl: cfg.base, apiKey: cfg.apiKey, transport: wire)
+        // ADR-039 (5.11.0): the lifecycle runs the way the SHIPPED SDK runs — device proofs ON (software keys: a Mac CLI
+        // has no enclave entitlement). One key store for the whole run, like one phone's Keychain.
+        proofs = DeviceProofs(storage: SendoraStorage(secure: RecordingSecureStore(), plain: RecordingPlainStore()),
+                              keys: SoftwareDeviceKeyProvider())
+        client = APIClient(baseUrl: cfg.base, apiKey: cfg.apiKey, transport: wire, deviceProofs: proofs)
     }
 
     // MARK: - Harness

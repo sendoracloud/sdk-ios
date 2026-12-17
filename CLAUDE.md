@@ -6,6 +6,111 @@ Published at `github.com/sendoracloud/sdk-ios`. Swift 5.9+, **iOS 15+** (`Packag
 
 
 
+## 5.11.0 (published 2026-12-17) — ADR-039 device-bound sessions, the iOS half (s58.428)
+
+Law: `docs/decisions/039-device-bound-sessions.md`, plan `docs/plans/device-bound-sessions.md` (§5 SDK rules, §11 nonce).
+Server half on prod `081c5a16` (flag `auth.pop`: staging `enforce`, prod `monitor`). First SDK of the four; folded into
+5.11.0 with the INV-18 batch below (operator, 11-25). ⚠ Version NOT bumped yet.
+
+**Shape — the auth machine is NOT touched.** Everything is in three new files and a transport wrapper, so the 36
+transition rows and their conformance replay are unchanged:
+- **`Internal/DeviceKey.swift`** — `SendoraDeviceKeyProvider` (`create` / `publicCoordinates` / `sign`).
+  `SystemDeviceKeyProvider`: CryptoKit `SecureEnclave.P256.Signing.PrivateKey` (access control
+  `AfterFirstUnlockThisDeviceOnly` + `.privateKeyUsage`); what is STORED is the enclave's wrapped handle
+  (`dataRepresentation`), usable only by that device's enclave. Software P-256 ONLY when `SecureEnclave.isAvailable` is
+  false (simulators). ⚠ Enclave present but refusing → NO key (never a silent software fallback) → unbound session.
+  Signatures are `rawRepresentation` (r‖s, 64 bytes) — never DER.
+- **`Internal/DeviceProofs.swift`** — the keys (ONE Keychain item `sendora_auth_pop`: `{v, keys:[{jkt, kind, key, at,
+  pending, rt}], nonce}`, max 4), the server nonce, the clock offset, and the proof (compact JWS, `typ: dpop+jwt`,
+  ES256, JWK in the header, `htm` / `htu` / `iat` / `jti` / `ath` / `nonce`). A key is found by the session's OWN claim
+  (`cnf.jkt` in its access token), else by `rt` (hash of its current refresh token) — never by "the current session".
+  A failed record write keeps the record in memory (`dirty`) and re-writes on the next change.
+- **`Internal/DeviceBoundTransport.swift`** — wraps the real transport (`APIClient(deviceProofs:)`), the ONLY place that
+  decides which request carries a proof and what a proof answer means:
+  - SIGN-IN paths (`signInPaths`; `linkPaths` only when the caller's Bearer says `is_anonymous`) → a NEW key stored
+    `pending` BEFORE the request, proof without `ath`. Answer's `cnf.jkt` == the key → `promote`; any other answer →
+    `drop`; NO answer → kept pending (the server may have bound it; pruned after a day).
+  - `/token/refresh`, `/token/revoke`, `/merge` → the session's key, proof naming the token (`ath`).
+  - `403 POP_INVALID` `nonce` | `clock` → take `details.nonce` / `details.serverTime`, sign again, ONE retry. Token
+    routes only — the server never refuses a sign-in over its proof.
+  - ⚠ refresh `403 POP_REQUIRED` while the key is LOST (record read, no such key — a restore onto another phone) →
+    answered to the machine as `401 INVALID_REFRESH_TOKEN { endReason: "revoked", deviceKeyLost: true }`, so the
+    existing dead-session row runs (`signedOut(.sessionExpired)`). Without it the server would refuse for ever and the
+    session would hang. ⚠ ONLY for `.lost`: a record that could not be READ (`.unknown`, locked device) or a key that
+    cannot sign right now passes the 403 through and the session is KEPT.
+  - Revoke (any outcome) / a dead refresh / `DELETE /me` 2xx → the key is dropped.
+- `Storage.deviceBindingKey` — in `secureKeys`, ⚠ NOT in `travellingAuthKeys` (stays `ThisDeviceOnly`).
+- `SendoraCloudConfig.deviceBoundSessions` (default `true`); `configure()` passes `DeviceProofs(storage:keys:)`.
+- **iOS readings:** no new `endReason` (`.revoked` — a new union value would need all four SDKs + the shared fixture;
+  add `device_key_lost` with the RN port). SSO completes through a URL fragment (no request) → that session is unbound.
+  A wrong clock at SIGN-IN is not repaired (the session is just unbound until the next sign-in).
+- **Guards.** `DeviceBoundSessionTests.swift` (24; every proof VERIFIED as the server verifies it — signature over the
+  embedded JWK, independent RFC 7638 thumbprint). `test_theSystemProviderSignsWithTheSecureEnclaveWhereThereIsOne`
+  is the ONLY test on the real enclave (runs on an Apple-silicon Mac, skips elsewhere). Harness:
+  `AuthHarness.deviceKeys` (nil = the pre-5.11 client), `TestJWT.make(jkt:)`. `swift test --skip Live` **237 (1
+  skipped), 0 failures**; iOS Simulator `xcodebuild` green.
+- **Live (staging, `auth.pop` = enforce):** `LiveLifecycleTests` + `LiveStagingTests` now run with proofs ON (software
+  keys) — 28/28 lifecycle steps incl. `/merge` of a bound account. `LiveDeviceBoundTests` DB1–DB6: bound at sign-up +
+  nonce delivered · refresh with proof · a copy with no proof → 403 and the phone unaffected · stale nonce → [403, 200]
+  one retry · restored phone (same tokens, no key) → signed out, original phone still works · revoke with proof, then 401.
+- **Mutations** (`scratchpad/ios-pop-mut.py`, restore in `finally`), failures over `DeviceBoundSessionTests` — 30/30
+  red: P1 no proof on sign-in · P2 proof does not name the token · P3 nonce left out · P4 DER signature · P5 key kept
+  though unbound · P6 key kept after a refused sign-in · P7 pending key dropped with no answer · P8 key for a guest
+  mint · P9 key for an account adding a credential · P10 no key for a guest becoming an account · P11 nonce refusal not
+  retried · P12 retried three times · P13 clock not repaired · P14 server time ignored · P15 lost key hangs · P16
+  unreadable record = lost · P17 cannot-sign = lost · P18 revoke without proof · P19 key kept after sign-out · P20
+  rotation not remembered · P21 dead session's key kept · P22 record travels · P23 no cap · P24 stale candidates kept ·
+  P25 failed write loses the key · P26 nonce header ignored · P27 refused sign-in retried · P28 jti reused · P29 wrong
+  URL signed · P30 thumbprint order.
+- ⚠ NOT test-covered: a real iPhone's enclave (same CryptoKit path as the Mac's, different hardware); the key's
+  `AfterFirstUnlockThisDeviceOnly` behaviour before first unlock; a real backup → restore (the live DB5 models it with
+  a copied store). Operator device check before the mirror tag.
+
+## 5.11.0 (published 2026-12-17) — INV-18: scheduled refresh only while active, real threshold, activity per attempt (s58.421)
+
+Lockstep port of the RN reference (`05fb1439`); plan + validation `docs/plans/sdk-lifecycle-refresh.md` (§2b). ⚠ Version
+NOT bumped yet (`SDKVersion.swift` + `SDK_RELEASES` + README pin in the release commit).
+
+- **`Internal/RefreshSchedule.swift`** — `RefreshSchedule` (verbatim port of the shared `refresh-schedule.ts`):
+  `scheduledRefreshDue(ttlMs:remainingMs:foreground:)`, threshold `max(ttl/5, min(120 s, ttl/2))` in `Int64` division;
+  unknown lifetime → 120 s; `accessTokenTtlMs(claims)` = `exp − iat` (JSON numbers only — a bridged Bool is refused).
+- **`proactiveTick(knownForeground:)`** (was a closure inside `startProactiveRefreshCron`): `retryPendingCommitIfNeeded()`
+  → **gate** (`isForeground()`) → (1) `refreshUnresolved()` → the SAME token (`force: true, graceRetry: true`), (2)
+  repair, (3) the threshold. `handleAppDidBecomeActive()` (the `didBecomeActive` observer; cron armed) →
+  `proactiveTick(knownForeground: true)` — the notification is the proof, not the monitor's flag.
+- ⚠⚠ **The old "anticipation" branch never refreshed.** It called `refreshAccessToken(force: false)`, and
+  `performRefresh` hands back the stashed token whenever it is still servable — so on iOS a scheduled refresh only ever
+  ran through the REPAIR path (< 30 s left). The due branch is now `force: true, staleToken: <the snapshot's token>`:
+  `performRefresh(staleToken:)` refreshes only while the stashed access token is still that one (another refresh that
+  landed in between is served, not rotated again). Android had the same defect, fixed in 4.26.0.
+- **`isForeground()`** = `MachineConfig.isForeground` seam, else UIKit `AppActiveMonitor.shared.isActive`
+  (`didBecomeActive` → true, `willResignActive` → false; initial `applicationState == .active` sampled once on MAIN via
+  the `sharedApplication` selector — extension-safe), else (no UIKit) `true`. ⚠ An app extension has no
+  `UIApplication` and gets no `didBecomeActive` → NEVER foreground: no scheduled refresh there (deliberately stricter
+  than supabase-swift / Firebase, which default an extension to foreground); `getAccessToken` still refreshes on demand.
+- **`refreshUnresolved()`** = a `graceRetry` record for the current token, nothing scheduled, nothing in flight, no
+  pending commit / rotation, not withheld. Never the INV-16 marker alone.
+- **Background activity per ATTEMPT (plan 3.4):** `endRefreshActivityIfIdle()` no longer waits for a scheduled grace
+  retry (`busy = isRefreshing`); each retry's `performRefresh` begins its own. `ExpiringActivity.maxHoldSeconds` 170 → 25.
+- ⚠ **NOT gated:** `getAccessToken` / `forceRefresh` / Bearer verbs, `settleUnknownIfNeeded`, the hydrate marker
+  refresh, the grace retries (same token inside the server's replay window).
+- **Guards:** `LifecycleRefreshTests` (11): fixture replay (constants + 23 rows), lifetime, T1 not-active ticks send
+  nothing, T2 grace retry while not active, T3 becoming active (threshold, event-not-flag), T4/T5 thresholds, the
+  `staleToken` rule, T7 unresolved → same token when active only, T8 a pending commit is never presented, T9
+  on-demand while not active. **Pin converted** (in-file note): `GuestLossTests.test_4_…` — the activity is released
+  when an unanswered attempt ends and the retry takes its own (`["begin","end","begin","end"]`; was held across the
+  schedule). Harness: `AuthHarness.foreground`, `drain()`, `TestJWT.make(iat:)`. `swift test --skip Live` **213
+  (1 skipped), 0 failures**; iOS Simulator `xcodebuild` green.
+- **Mutations** (`scratchpad/ios-lifecycle-mut.py`, backups `ios-lc-bak__*`, restored in `finally`, md5 checked),
+  failures over `LifecycleRefreshTests|GuestLossTests` — 17/17 red: I1 no gate 3 · I2 last-minute threshold 17 · I3 floor
+  uncapped 2 · I4 lifetime from remaining 15 · I5 becoming active does not run the pass 7 · I6 always refreshes 2 · I7
+  refresh refused while not active 9 · I8 grace retries gated 2 · I9 unresolved never 4 · I10 unresolved while not
+  active 1 · I11 divisor drift 7 · I12 flag instead of the event 4 · I13 due branch not forced (the old call) 15 · I14
+  `staleToken` ignored 3 · I15 unresolved ignores a pending commit 1 · I16 activity held across the schedule 2 · I17
+  lifetime without `iat` 4.
+  ⚠ NOT test-covered: `AppActiveMonitor` itself and the extension case (UIKit-only; the simulator build compiles them,
+  the seam drives the rule); a real suspension on a device (the operator's device check).
+
 ## Unreleased — token durability, ADR-033 rev 3 §3.8 (s58.415) — version 5.10.0, NOT yet published
 
 Law: ADR-033 "Revision 3" + §3.8 (INV-16, INV-17, quarantine, sign-out (decision C), release by occupant); shared rows in
